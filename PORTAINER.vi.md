@@ -3,6 +3,13 @@
 Cấu hình riêng: `docker-compose.portainer.yml`. Không sửa compose gốc.
 Mặc định dùng image release bảo mật [1.2.14](https://github.com/flowsint/flowsint/releases/tag/v1.2.14), tag không có chữ v. Hai image chính dùng namespace GHCR mới `flowsint`, theo [thay đổi upstream ngày 07/12/2026](https://github.com/flowsint/flowsint/commit/c763ff724e20f5d560be6b3aed25f7df16a40042). Namespace cũ `reconurge` không có image đã yêu cầu trong lần deploy thực tế. Nếu đã đặt `FLOWSINT_IMAGE_OWNER`, đổi thành `flowsint`. Kiểm tra tag `1.2.14` trên Docker host trước khi deploy bằng `docker manifest inspect ghcr.io/flowsint/flowsint-app:1.2.14` và `docker manifest inspect ghcr.io/flowsint/flowsint-api:1.2.14`. Không dùng latest cho ứng dụng.
 
+
+## Cài nhanh — lưu trữ mặc định của Docker, tự sinh secret
+
+Nếu dùng `docker-compose.portainer-default.yml` (Docker Standalone), chọn Repository URL `https://github.com/hoangthang0106/flowsint`, ref `refs/heads/main`, Stack name `flowsint`. Chỉ cần nhập `FLOWSINT_BIND_IP` là IP LAN của Docker host. Port mặc định 18905, image owner `flowsint`, version 1.2.14. Không cần FLOWSINT_DATA_DIR hoặc tạo key thủ công. Service init-secrets chạy offline một lần, tự sinh mật khẩu PostgreSQL/Neo4j và hai key bảo mật, lưu trong ba named volume pg_secret, neo4j_secret, app_secrets. Trạng thái init-secrets Exited (0) là bình thường. Giữ nguyên các volume secret khi cập nhật, sao lưu cùng database; không xoá/prune. Nếu đã khởi tạo database với cấu hình cũ, giữ nguyên bốn biến secret cũ trong Portainer ở lần chuyển đổi đầu tiên: initializer sẽ dùng lại chúng. Không tự sinh lại nếu đã có dữ liệu. Không chuyển từ bản bind HDD sang bản default nếu chưa migrate. Sau khi có tài khoản, đặt FLOWSINT_ALLOW_REGISTRATION=0 rồi redeploy.
+
+Các mục bên dưới áp dụng cho bản HDD thủ công `docker-compose.portainer.yml`.
+
 ## 1. Kiểm tra trước khi cài
 
 Chạy trên **máy Linux đang chạy Docker** (không phải GUI Proxmox nếu Docker ở VM/LXC):

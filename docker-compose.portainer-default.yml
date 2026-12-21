@@ -1,6 +1,6 @@
 # Flowsint for Portainer (Docker Standalone): Docker-managed persistent named volumes.
 # For a fresh install without FLOWSINT_DATA_DIR. Do not switch from HDD bind mounts without migrating data.
-# Required environment variables: see PORTAINER.vi.md (skip HDD path setup).
+# Only FLOWSINT_BIND_IP is required. Secrets are generated locally and persisted; existing optional secrets are adopted on first run.
 x-logging: &logging
   driver: json-file
   options:
@@ -8,27 +8,77 @@ x-logging: &logging
     max-file: "3"
 
 x-app-env: &app-env
-  DATABASE_URL: postgresql://flowsint:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/flowsint
   NEO4J_URI_BOLT: bolt://neo4j:7687
   NEO4J_USERNAME: neo4j
-  NEO4J_PASSWORD: ${NEO4J_PASSWORD:?Set NEO4J_PASSWORD}
-  AUTH_SECRET: ${AUTH_SECRET:?Set AUTH_SECRET}
-  MASTER_VAULT_KEY_V1: ${MASTER_VAULT_KEY_V1:?Set MASTER_VAULT_KEY_V1}
   REDIS_URL: redis://redis:6379/0
   ALLOWED_ORIGINS: http://${FLOWSINT_BIND_IP:?Set FLOWSINT_BIND_IP}:${FLOWSINT_PORT:-18905}
   SSRF_ALLOWED_PRIVATE_HOSTS: ""
 
 services:
+  init-secrets:
+    # One-shot offline initializer. Retains existing secrets on every redeploy.
+    image: postgres:15-alpine
+    user: "0:0"
+    restart: "no"
+    logging: *logging
+    network_mode: none
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-}
+      AUTH_SECRET: ${AUTH_SECRET:-}
+      MASTER_VAULT_KEY_V1: ${MASTER_VAULT_KEY_V1:-}
+    volumes:
+      - pg_secret:/secrets/postgres
+      - neo4j_secret:/secrets/neo4j
+      - app_secrets:/secrets/app
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        hex() { od -An -v -tx1 -N32 /dev/urandom | tr -d ' \n'; }
+        b64() { head -c 32 /dev/urandom | base64 | tr -d '\n'; }
+        save() {
+          path="$$1"
+          value="$$2"
+          kind="$$3"
+          if [ -s "$$path" ]; then
+            chmod 0444 "$$path"
+            return
+          fi
+          if [ -z "$$value" ]; then
+            case "$$kind" in
+              hex) value="$$(hex)" ;;
+              neo4j) value="neo4j/$$(hex)" ;;
+              vault) value="base64:$$(b64)" ;;
+            esac
+          fi
+          [ -n "$$value" ]
+          tmp="$${path}.tmp"
+          printf '%s' "$$value" > "$$tmp"
+          chmod 0444 "$$tmp"
+          mv -f "$$tmp" "$$path"
+        }
+        neo=""
+        if [ -n "$$NEO4J_PASSWORD" ]; then neo="neo4j/$$NEO4J_PASSWORD"; fi
+        save /secrets/postgres/password "$$POSTGRES_PASSWORD" hex
+        save /secrets/neo4j/auth "$$neo" neo4j
+        save /secrets/app/auth_secret "$$AUTH_SECRET" hex
+        save /secrets/app/vault_key "$$MASTER_VAULT_KEY_V1" vault
+        echo "Persistent secrets ready."
+
   postgres:
     image: postgres:15-alpine
     restart: unless-stopped
     logging: *logging
     environment:
       POSTGRES_USER: flowsint
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD_FILE: /run/flowsint-secrets/postgres/password
       POSTGRES_DB: flowsint
     volumes:
       - pg_data:/var/lib/postgresql/data
+      - pg_secret:/run/flowsint-secrets/postgres:ro
+    depends_on:
+      init-secrets: {condition: service_completed_successfully}
     networks: [backend]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U flowsint -d flowsint"]
@@ -55,7 +105,7 @@ services:
     restart: unless-stopped
     logging: *logging
     environment:
-      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:?Set NEO4J_PASSWORD}
+      NEO4J_AUTH_FILE: /run/flowsint-secrets/neo4j/auth
       NEO4J_PLUGINS: '["apoc"]'
       NEO4J_apoc_export_file_enabled: "true"
       NEO4J_apoc_import_file_enabled: "true"
@@ -65,9 +115,12 @@ services:
       - neo4j_logs:/logs
       - neo4j_import:/var/lib/neo4j/import
       - neo4j_plugins:/plugins
+      - neo4j_secret:/run/flowsint-secrets/neo4j:ro
+    depends_on:
+      init-secrets: {condition: service_completed_successfully}
     networks: [backend]
     healthcheck:
-      test: ["CMD-SHELL", "cypher-shell -u neo4j -p \"$${NEO4J_AUTH#*/}\" 'RETURN 1'"]
+      test: ["CMD-SHELL", "auth=$$(cat /run/flowsint-secrets/neo4j/auth) && cypher-shell -u neo4j -p \"$${auth#*/}\" 'RETURN 1'"]
       interval: 10s
       timeout: 20s
       retries: 15
@@ -79,9 +132,28 @@ services:
     logging: *logging
     security_opt: ["no-new-privileges:true"]
     environment: *app-env
+    volumes: &secret-mounts
+      - pg_secret:/run/flowsint-secrets/postgres:ro
+      - neo4j_secret:/run/flowsint-secrets/neo4j:ro
+      - app_secrets:/run/flowsint-secrets/app:ro
+    entrypoint: &secret-entrypoint
+      - /bin/sh
+      - -ec
+      - |
+        export POSTGRES_PASSWORD="$$(cat /run/flowsint-secrets/postgres/password)"
+        export DATABASE_URL="$$(python -c 'import os, urllib.parse; print("postgresql://flowsint:"+urllib.parse.quote(os.environ["POSTGRES_PASSWORD"],safe="")+"@postgres:5432/flowsint")')"
+        unset POSTGRES_PASSWORD
+        neo="$$(cat /run/flowsint-secrets/neo4j/auth)"
+        export NEO4J_PASSWORD="$${neo#*/}"
+        export AUTH_SECRET="$$(cat /run/flowsint-secrets/app/auth_secret)"
+        export MASTER_VAULT_KEY_V1="$$(cat /run/flowsint-secrets/app/vault_key)"
+        exec ./entrypoint.sh "$$@"
+      - --
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "5001"]
     # Deliberately no host Docker socket. Native/API enrichers only.
     networks: [backend, frontend]
     depends_on:
+      init-secrets: {condition: service_completed_successfully}
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
       neo4j: {condition: service_healthy}
@@ -101,8 +173,11 @@ services:
     environment:
       <<: *app-env
       SKIP_MIGRATIONS: "true"
+    volumes: *secret-mounts
+    entrypoint: *secret-entrypoint
     networks: [backend, frontend]
     depends_on:
+      init-secrets: {condition: service_completed_successfully}
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
       neo4j: {condition: service_healthy}
@@ -177,6 +252,9 @@ networks:
     driver: bridge
 
 volumes:
+  pg_secret:
+  neo4j_secret:
+  app_secrets:
   pg_data:
   redis_data:
   neo4j_data:
