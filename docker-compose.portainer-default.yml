@@ -8,13 +8,28 @@ x-logging: &logging
     max-file: "3"
 
 x-app-env: &app-env
-  NEO4J_URI_BOLT: bolt://neo4j:7687
+  NEO4J_URI_BOLT: bolt://127.0.0.1:7687
   NEO4J_USERNAME: neo4j
-  REDIS_URL: redis://redis:6379/0
+  REDIS_URL: redis://127.0.0.1:6379/0
   ALLOWED_ORIGINS: http://${FLOWSINT_BIND_IP:?Set FLOWSINT_BIND_IP}:${FLOWSINT_PORT:-18905}
   SSRF_ALLOWED_PRIVATE_HOSTS: ""
 
 services:
+  gateway:
+    # Reuse the existing Docker bridge; never create a Compose subnet.
+    image: alpine:3.22
+    restart: unless-stopped
+    logging: *logging
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    network_mode: bridge
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ["exec sleep 2147483647"]
+    ports:
+      - "${FLOWSINT_BIND_IP:?Set FLOWSINT_BIND_IP}:${FLOWSINT_PORT:-18905}:${FLOWSINT_PORT:-18905}"
+
   init-secrets:
     # One-shot offline initializer. Retains existing secrets on every redeploy.
     image: postgres:15-alpine
@@ -74,14 +89,16 @@ services:
       POSTGRES_USER: flowsint
       POSTGRES_PASSWORD_FILE: /run/flowsint-secrets/postgres/password
       POSTGRES_DB: flowsint
+    command: ["postgres", "-c", "listen_addresses=127.0.0.1"]
     volumes:
       - pg_data:/var/lib/postgresql/data
       - pg_secret:/run/flowsint-secrets/postgres:ro
     depends_on:
+      gateway: {condition: service_started, restart: true}
       init-secrets: {condition: service_completed_successfully}
-    networks: [backend]
+    network_mode: service:gateway
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U flowsint -d flowsint"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U flowsint -d flowsint"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -90,10 +107,12 @@ services:
     image: redis:7-alpine
     restart: unless-stopped
     logging: *logging
-    command: ["redis-server", "--appendonly", "yes"]
+    command: ["redis-server", "--appendonly", "yes", "--bind", "127.0.0.1"]
     volumes:
       - redis_data:/data
-    networks: [backend]
+    network_mode: service:gateway
+    depends_on:
+      gateway: {condition: service_started, restart: true}
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -107,6 +126,7 @@ services:
     environment:
       NEO4J_AUTH_FILE: /run/flowsint-secrets/neo4j/auth
       NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_server_default__listen__address: 127.0.0.1
       NEO4J_apoc_export_file_enabled: "true"
       NEO4J_apoc_import_file_enabled: "true"
       NEO4J_apoc_import_file_use__neo4j__config: "true"
@@ -117,8 +137,9 @@ services:
       - neo4j_plugins:/plugins
       - neo4j_secret:/run/flowsint-secrets/neo4j:ro
     depends_on:
+      gateway: {condition: service_started, restart: true}
       init-secrets: {condition: service_completed_successfully}
-    networks: [backend]
+    network_mode: service:gateway
     healthcheck:
       test: ["CMD-SHELL", "auth=$$(cat /run/flowsint-secrets/neo4j/auth) && cypher-shell -u neo4j -p \"$${auth#*/}\" 'RETURN 1'"]
       interval: 10s
@@ -141,7 +162,7 @@ services:
       - -ec
       - |
         export POSTGRES_PASSWORD="$$(cat /run/flowsint-secrets/postgres/password)"
-        export DATABASE_URL="$$(python -c 'import os, urllib.parse; print("postgresql://flowsint:"+urllib.parse.quote(os.environ["POSTGRES_PASSWORD"],safe="")+"@postgres:5432/flowsint")')"
+        export DATABASE_URL="$$(python -c 'import os, urllib.parse; print("postgresql://flowsint:"+urllib.parse.quote(os.environ["POSTGRES_PASSWORD"],safe="")+"@127.0.0.1:5432/flowsint")')"
         unset POSTGRES_PASSWORD
         neo="$$(cat /run/flowsint-secrets/neo4j/auth)"
         export NEO4J_PASSWORD="$${neo#*/}"
@@ -149,10 +170,11 @@ services:
         export MASTER_VAULT_KEY_V1="$$(cat /run/flowsint-secrets/app/vault_key)"
         exec ./entrypoint.sh "$$@"
       - --
-    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "5001"]
+    command: ["uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "5001"]
     # Deliberately no host Docker socket. Native/API enrichers only.
-    networks: [backend, frontend]
+    network_mode: service:gateway
     depends_on:
+      gateway: {condition: service_started, restart: true}
       init-secrets: {condition: service_completed_successfully}
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
@@ -175,8 +197,9 @@ services:
       SKIP_MIGRATIONS: "true"
     volumes: *secret-mounts
     entrypoint: *secret-entrypoint
-    networks: [backend, frontend]
+    network_mode: service:gateway
     depends_on:
+      gateway: {condition: service_started, restart: true}
       init-secrets: {condition: service_completed_successfully}
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
@@ -194,8 +217,6 @@ services:
     restart: unless-stopped
     logging: *logging
     security_opt: ["no-new-privileges:true"]
-    ports:
-      - "${FLOWSINT_BIND_IP:?Set FLOWSINT_BIND_IP}:${FLOWSINT_PORT:-18905}:${FLOWSINT_PORT:-18905}"
     environment:
       FLOWSINT_BIND_IP: ${FLOWSINT_BIND_IP:?Set FLOWSINT_BIND_IP}
       FLOWSINT_PORT: "${FLOWSINT_PORT:-18905}"
@@ -229,13 +250,19 @@ services:
             if (reg == "0") print "        location ~* ^/api/auth/register/?$$ { return 403; }"
             proxy_found=1
           }
+          /^[[:space:]]*proxy_pass http:\/\/api:5001;/ {
+            print "            proxy_pass http://127.0.0.1:5001;"
+            upstream_found=1
+            next
+          }
           { print }
-          END { if (!map_found || !listen_found || !proxy_found) exit 1 }
+          END { if (!map_found || !listen_found || !proxy_found || !upstream_found) exit 1 }
         ' /etc/nginx/nginx.conf > /tmp/flowsint-nginx.conf
         nginx -t -c /tmp/flowsint-nginx.conf
         exec nginx -c /tmp/flowsint-nginx.conf -g 'daemon off;'
-    networks: [frontend]
+    network_mode: service:gateway
     depends_on:
+      gateway: {condition: service_started, restart: true}
       api: {condition: service_healthy}
     healthcheck:
       test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:$$FLOWSINT_PORT/health || exit 1"]
@@ -244,12 +271,6 @@ services:
       retries: 3
       start_period: 10s
 
-networks:
-  backend:
-    driver: bridge
-    internal: true
-  frontend:
-    driver: bridge
 
 volumes:
   pg_secret:

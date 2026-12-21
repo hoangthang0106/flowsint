@@ -10,6 +10,12 @@ Nếu dùng `docker-compose.portainer-default.yml` (Docker Standalone), chọn R
 
 Các mục bên dưới áp dụng cho bản HDD thủ công `docker-compose.portainer.yml`.
 
+## Mạng Docker: không tạo subnet mới
+
+Các compose Portainer dùng đúng mạng Docker `bridge` có sẵn. Chỉ gateway nhận một IP nội bộ Docker; PostgreSQL, Redis, Neo4j, API, worker và web chia sẻ network namespace của gateway. Không khai báo IP tĩnh, không tạo bridge/subnet/VLAN mới. Database/API chỉ lắng nghe loopback trong namespace đó. Chỉ gateway publish web port.
+
+**Nếu đã chạy bản trước:** remove đúng stack `flowsint` và các network cũ `flowsint_backend`, `flowsint_frontend` nếu vẫn còn; không xóa volume hoặc secret. Không prune network Docker toàn hệ thống. Kiểm tra subnet bridge hiện có bằng `docker network inspect bridge --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}'` trước khi deploy; nếu bridge hiện có chồng LAN/VLAN, dừng lại. Khi cập nhật gateway, redeploy toàn stack để mọi container chia sẻ đúng namespace.
+
 ## 1. Kiểm tra trước khi cài
 
 Chạy trên **máy Linux đang chạy Docker** (không phải GUI Proxmox nếu Docker ở VM/LXC):
@@ -22,7 +28,7 @@ ip route
 docker network ls
 ```
 
-Port 18905 là đề xuất; nếu đã sử dụng, chọn port trống và đặt FLOWSINT_PORT tương ứng. Chọn IP LAN tĩnh thực sự gắn trên host Docker (10.x, 172.16–31.x hoặc 192.168.x); không dùng IP WAN hay 0.0.0.0. Kiểm tra mạng bridge Docker không chồng subnet LAN/VLAN (đặc biệt các mạng Proxmox hiện có). Không dùng network_mode: host, subnet tĩnh đoán trước, hay mạng external dùng chung.
+Port 18905 là đề xuất; nếu đã sử dụng, chọn port trống và đặt FLOWSINT_PORT tương ứng. Chọn IP LAN tĩnh thực sự gắn trên host Docker (10.x, 172.16–31.x hoặc 192.168.x); không dùng IP WAN hay 0.0.0.0. Kiểm tra mạng bridge Docker không chồng subnet LAN/VLAN (đặc biệt các mạng Proxmox hiện có). Không dùng network_mode: host hoặc subnet tĩnh đoán trước.
 
 ## 2. Tạo thư mục HDD và secret
 
@@ -77,7 +83,7 @@ Thêm Environment variables trong Portainer (thay giá trị mô tả bằng gi�
 | FLOWSINT_ALLOW_REGISTRATION | 1 |
 | FLOWSINT_VERSION | 1.2.14 (tùy chọn, mặc định có sẵn) |
 
-Deploy the stack. Kiểm tra 6 services đều running/healthy; Neo4j cần thời gian khởi tạo, tải APOC và migrations. Nếu image pull thất bại, kiểm tra tag/package trên GHCR; không hạ cấp xuống bản cũ có lỗ hổng. Không cần make, build hoặc clone thủ công trên server.
+Deploy the stack. Kiểm tra các dịch vụ đều running/healthy (init-secrets Exited 0 là bình thường); Neo4j cần thời gian khởi tạo, tải APOC và migrations. Nếu image pull thất bại, kiểm tra tag/package trên GHCR; không hạ cấp xuống bản cũ có lỗ hổng. Không cần make, build hoặc clone thủ công trên server.
 
 ## 4. Đăng nhập và giới hạn truy cập
 
@@ -87,12 +93,12 @@ Không NAT/forward port qua router; giới hạn firewall/VLAN tới máy quản
 
 ## 5. Port và dữ liệu
 
-Chỉ web công bố ra IP LAN. Port mặc định 18905:18905 (Nginx thực sự lắng nghe 18905). API 5001, PostgreSQL 5432, Redis 6379, Neo4j 7474/7687 chỉ trong Docker; không xung đột port host GLPI, Redis… Hai bridge riêng; backend DB là internal, API/worker cần truy cập Internet cho tra cứu công khai. SSRF_ALLOWED_PRIVATE_HOSTS để trống. Celery giảm concurrency từ 10 xuống 4. Log container xoay vòng 10 MB × 3 file. Đường dẫn dữ liệu PostgreSQL, Redis, Neo4j gắn HDD, không sử dụng volume mặc định trên SSD.
+Chỉ web công bố ra IP LAN. Port mặc định 18905:18905 (Nginx thực sự lắng nghe 18905). API 5001, PostgreSQL 5432, Redis 6379, Neo4j 7474/7687 chỉ trong Docker; không xung đột port host GLPI, Redis… Không tạo bridge riêng; dùng một IP Docker trên bridge sẵn có qua gateway, database và API chỉ listen loopback, API/worker cần Internet cho tra cứu công khai. SSRF_ALLOWED_PRIVATE_HOSTS để trống. Celery giảm concurrency từ 10 xuống 4. Log container xoay vòng 10 MB × 3 file. Đường dẫn dữ liệu PostgreSQL, Redis, Neo4j gắn HDD, không sử dụng volume mặc định trên SSD.
 
 **Giới hạn bảo mật:** Không gắn /var/run/docker.sock vì read-only mount vẫn có thể cho phép gọi API đặc quyền Docker. Enricher dùng DNS/WHOIS/Python/API có thể hoạt động nhưng những enricher cần chạy container khác (ví dụ Subfinder) sẽ không hoạt động hoặc báo không kết nối được daemon. Một số enrichers cần API key và Internet. Không cấp quyền socket host để khắc phục; nếu cần đầy đủ Docker-based enrichers, cân nhắc môi trường Docker riêng trong VM cô lập chỉ dành cho Flowsint. Không coi bản cấu hình này là kiểm toán mã nguồn.
 
 ## 6. Bảo trì
 
-Snapshot/backup dữ liệu PostgreSQL, Neo4j và Redis nhất quán trước khi nâng cấp (dừng stack trước khi sao chép nguyên thư mục dữ liệu; không dùng bản copy nóng làm backup duy nhất). Lưu an toàn các secret riêng. Dữ liệu trên HDD không thay thế backup. Thay FLOWSINT_VERSION sau khi xem release note, kiểm tra namespace/tag image, rồi Pull and redeploy trong Portainer; không xóa thư mục HDD, giữ nguyên secret. Nếu frontend báo lỗi upstream sau khi API bị recreate độc lập, restart container app để nginx phân giải lại hostname api.
+Snapshot/backup dữ liệu PostgreSQL, Neo4j và Redis nhất quán trước khi nâng cấp (dừng stack trước khi sao chép nguyên thư mục dữ liệu; không dùng bản copy nóng làm backup duy nhất). Lưu an toàn các secret riêng. Dữ liệu trên HDD không thay thế backup. Thay FLOWSINT_VERSION sau khi xem release note, kiểm tra namespace/tag image, rồi Pull and redeploy trong Portainer; không xóa thư mục HDD, giữ nguyên secret. Khi gateway bị recreate, redeploy toàn stack để các container chia sẻ lại network namespace đúng.
 
 Đã kiểm tra cấu trúc YAML và logic sinh cấu hình Nginx từ nginx.conf của release 1.2.14, chưa chạy thử Docker trên host thật. Cần xác nhận port, đường dẫn mount và quyền ghi tại host. Dùng cho nghiên cứu hợp pháp, được phép, không thu thập trái phép dữ liệu cá nhân.
