@@ -74,7 +74,7 @@ services:
       start_period: 45s
 
   api:
-    image: ghcr.io/${FLOWSINT_IMAGE_OWNER:-reconurge}/flowsint-api:${FLOWSINT_VERSION:-1.2.14}
+    image: ghcr.io/${FLOWSINT_IMAGE_OWNER:-flowsint}/flowsint-api:${FLOWSINT_VERSION:-1.2.14}
     restart: unless-stopped
     logging: *logging
     security_opt: ["no-new-privileges:true"]
@@ -93,7 +93,7 @@ services:
       start_period: 60s
 
   celery:
-    image: ghcr.io/${FLOWSINT_IMAGE_OWNER:-reconurge}/flowsint-api:${FLOWSINT_VERSION:-1.2.14}
+    image: ghcr.io/${FLOWSINT_IMAGE_OWNER:-flowsint}/flowsint-api:${FLOWSINT_VERSION:-1.2.14}
     restart: unless-stopped
     logging: *logging
     security_opt: ["no-new-privileges:true"]
@@ -115,7 +115,7 @@ services:
       start_period: 60s
 
   app:
-    image: ghcr.io/${FLOWSINT_IMAGE_OWNER:-reconurge}/flowsint-app:${FLOWSINT_VERSION:-1.2.14}
+    image: ghcr.io/${FLOWSINT_IMAGE_OWNER:-flowsint}/flowsint-app:${FLOWSINT_VERSION:-1.2.14}
     restart: unless-stopped
     logging: *logging
     security_opt: ["no-new-privileges:true"]

@@ -1,7 +1,7 @@
 # Flowsint — triển khai Portainer (Docker Standalone)
 
 Cấu hình riêng: `docker-compose.portainer.yml`. Không sửa compose gốc.
-Mặc định dùng image release bảo mật [1.2.14](https://github.com/flowsint/flowsint/releases/tag/v1.2.14), tag không có chữ v. Hai image chính của tag này được cấu hình theo namespace GHCR trong compose upstream ở tag đó (`reconurge`). Không dùng latest cho ứng dụng.
+Mặc định dùng image release bảo mật [1.2.14](https://github.com/flowsint/flowsint/releases/tag/v1.2.14), tag không có chữ v. Hai image chính dùng namespace GHCR mới `flowsint`, theo [thay đổi upstream ngày 07/12/2026](https://github.com/flowsint/flowsint/commit/c763ff724e20f5d560be6b3aed25f7df16a40042). Namespace cũ `reconurge` không có image đã yêu cầu trong lần deploy thực tế. Nếu đã đặt `FLOWSINT_IMAGE_OWNER`, đổi thành `flowsint`. Kiểm tra tag `1.2.14` trên Docker host trước khi deploy bằng `docker manifest inspect ghcr.io/flowsint/flowsint-app:1.2.14` và `docker manifest inspect ghcr.io/flowsint/flowsint-api:1.2.14`. Không dùng latest cho ứng dụng.
 
 ## 1. Kiểm tra trước khi cài
 
