@@ -1,0 +1,200 @@
+# Flowsint for Portainer (Docker Standalone). No changes to upstream compose.
+# Required environment variables: see PORTAINER.vi.md.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql://flowsint:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/flowsint
+  NEO4J_URI_BOLT: bolt://neo4j:7687
+  NEO4J_USERNAME: neo4j
+  NEO4J_PASSWORD: ${NEO4J_PASSWORD:?Set NEO4J_PASSWORD}
+  AUTH_SECRET: ${AUTH_SECRET:?Set AUTH_SECRET}
+  MASTER_VAULT_KEY_V1: ${MASTER_VAULT_KEY_V1:?Set MASTER_VAULT_KEY_V1}
+  REDIS_URL: redis://redis:6379/0
+  ALLOWED_ORIGINS: http://${FLOWSINT_BIND_IP:?Set FLOWSINT_BIND_IP}:${FLOWSINT_PORT:-18905}
+  SSRF_ALLOWED_PRIVATE_HOSTS: ""
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      POSTGRES_USER: flowsint
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_DB: flowsint
+    volumes:
+      - type: bind
+        source: ${FLOWSINT_DATA_DIR:?Set FLOWSINT_DATA_DIR}/postgres
+        target: /var/lib/postgresql/data
+        bind:
+          create_host_path: false
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flowsint -d flowsint"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    logging: *logging
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - type: bind
+        source: ${FLOWSINT_DATA_DIR:?Set FLOWSINT_DATA_DIR}/redis
+        target: /data
+        bind:
+          create_host_path: false
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  neo4j:
+    image: neo4j:5.26
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:?Set NEO4J_PASSWORD}
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_apoc_export_file_enabled: "true"
+      NEO4J_apoc_import_file_enabled: "true"
+      NEO4J_apoc_import_file_use__neo4j__config: "true"
+    volumes:
+      - type: bind
+        source: ${FLOWSINT_DATA_DIR:?Set FLOWSINT_DATA_DIR}/neo4j/data
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FLOWSINT_DATA_DIR:?Set FLOWSINT_DATA_DIR}/neo4j/logs
+        target: /logs
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FLOWSINT_DATA_DIR:?Set FLOWSINT_DATA_DIR}/neo4j/import
+        target: /var/lib/neo4j/import
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FLOWSINT_DATA_DIR:?Set FLOWSINT_DATA_DIR}/neo4j/plugins
+        target: /plugins
+        bind:
+          create_host_path: false
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p \"$${NEO4J_AUTH#*/}\" 'RETURN 1'"]
+      interval: 10s
+      timeout: 20s
+      retries: 15
+      start_period: 45s
+
+  api:
+    image: ghcr.io/${FLOWSINT_IMAGE_OWNER:-reconurge}/flowsint-api:${FLOWSINT_VERSION:-1.2.14}
+    restart: unless-stopped
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    environment: *app-env
+    # Deliberately no host Docker socket. Native/API enrichers only.
+    networks: [backend, frontend]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      neo4j: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:5001/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+  celery:
+    image: ghcr.io/${FLOWSINT_IMAGE_OWNER:-reconurge}/flowsint-api:${FLOWSINT_VERSION:-1.2.14}
+    restart: unless-stopped
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    command: ["celery", "-A", "flowsint_core.core.celery", "worker", "--loglevel=info", "--pool=threads", "--concurrency=4"]
+    environment:
+      <<: *app-env
+      SKIP_MIGRATIONS: "true"
+    networks: [backend, frontend]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      neo4j: {condition: service_healthy}
+      api: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A flowsint_core.core.celery inspect ping -d celery@$$HOSTNAME || exit 1"]
+      interval: 30s
+      timeout: 20s
+      retries: 5
+      start_period: 60s
+
+  app:
+    image: ghcr.io/${FLOWSINT_IMAGE_OWNER:-reconurge}/flowsint-app:${FLOWSINT_VERSION:-1.2.14}
+    restart: unless-stopped
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "${FLOWSINT_BIND_IP:?Set FLOWSINT_BIND_IP}:${FLOWSINT_PORT:-18905}:${FLOWSINT_PORT:-18905}"
+    environment:
+      FLOWSINT_BIND_IP: ${FLOWSINT_BIND_IP:?Set FLOWSINT_BIND_IP}
+      FLOWSINT_PORT: "${FLOWSINT_PORT:-18905}"
+      FLOWSINT_ALLOW_REGISTRATION: "${FLOWSINT_ALLOW_REGISTRATION:-1}"
+    # Render from the image's original config without a repo-relative bind mount.
+    # Keep the original Host-header protection and allow only the selected LAN IP.
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        case "$$FLOWSINT_BIND_IP" in
+          10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) ;;
+          *) echo "FLOWSINT_BIND_IP must be a private IPv4 address"; exit 1 ;;
+        esac
+        case "$$FLOWSINT_BIND_IP" in *[!0-9.]*) exit 1 ;; esac
+        case "$$FLOWSINT_PORT" in ""|*[!0-9]*) exit 1 ;; esac
+        [ "$$FLOWSINT_PORT" -ge 1024 ] && [ "$$FLOWSINT_PORT" -le 65535 ]
+        case "$$FLOWSINT_ALLOW_REGISTRATION" in 0|1) ;; *) exit 1 ;; esac
+        awk -v ip="$$FLOWSINT_BIND_IP" -v port="$$FLOWSINT_PORT" -v reg="$$FLOWSINT_ALLOW_REGISTRATION" '
+          /^[[:space:]]*map .*is_flowsint_host[[:space:]]*\{/ {
+            print
+            printf "        \"%s\" 1;\n        \"%s:%s\" 1;\n", ip, ip, port
+            map_found=1
+            next
+          }
+          /^[[:space:]]*listen 8080;/ {
+            printf "        listen %s;\n", port
+            listen_found=1
+            next
+          }
+          /^[[:space:]]*location \/api\/[[:space:]]*\{/ {
+            if (reg == "0") print "        location ~* ^/api/auth/register/?$$ { return 403; }"
+            proxy_found=1
+          }
+          { print }
+          END { if (!map_found || !listen_found || !proxy_found) exit 1 }
+        ' /etc/nginx/nginx.conf > /tmp/flowsint-nginx.conf
+        nginx -t -c /tmp/flowsint-nginx.conf
+        exec nginx -c /tmp/flowsint-nginx.conf -g 'daemon off;'
+    networks: [frontend]
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:$$FLOWSINT_PORT/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+networks:
+  backend:
+    driver: bridge
+    internal: true
+  frontend:
+    driver: bridge
